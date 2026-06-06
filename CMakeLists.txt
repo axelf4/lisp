@@ -1,15 +1,18 @@
 cmake_minimum_required(VERSION 3.31)
 project(lisp C)
 
-set(CMAKE_C_STANDARD 23)
-set(CMAKE_C_STANDARD_REQUIRED ON)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(CheckCSourceRuns)
 include(CheckIPOSupported)
+include(CheckUnwindTablesGenerated)
 include(GNUInstallDirs)
 include(CTest)
 find_package(LTTngUST 2.14.0)
 find_package(cmocka 1.1.0)
+
+set(CMAKE_C_STANDARD 23)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 
 check_c_source_runs("#include <stdlib.h>
 int main() { void *ptr = &&foo; goto *ptr; return EXIT_FAILURE; foo: }"
@@ -19,8 +22,13 @@ check_c_source_runs([[int main() { register int x __asm__ ("rbp");
 if(NOT HAVE_GENERAL_PURPOSE_RBP)
   set(preserve_frame_pointer TRUE)
 endif()
+check_unwind_tables_generated(HAVE_UNWIND_TABLES)
+if(NOT (HAVE_UNWIND_TABLES AND CMAKE_C_COMPILER_ID STREQUAL "GNU"))
+  set(default_use_sjlj TRUE)
+endif()
 
 set(LG_PAGE "Detect" CACHE STRING "Explicit log2 page size; \"Detect\" or \"Dynamic\".")
+option(USE_SJLJ "Use setjmp/longjmp exception handling." ${default_use_sjlj})
 option(WITH_JIT "Enable just-in-time compilation." ON)
 option(PRESERVE_FRAME_POINTER "Disable RBP usage as a general-purpose register."
   ${preserve_frame_pointer})
@@ -80,11 +88,16 @@ target_compile_definitions(lisplib PRIVATE
   HAVE_COMPUTED_GOTO=$<BOOL:${HAVE_COMPUTED_GOTO}>
   PRESERVE_FRAME_POINTER=$<BOOL:${PRESERVE_FRAME_POINTER}>
   ENABLE_TRACING=$<BOOL:${WITH_TRACING}>
-  LIBRESTORE_SO="${CMAKE_INSTALL_FULL_LIBDIR}/${CMAKE_SHARED_LIBRARY_PREFIX}restore${CMAKE_SHARED_LIBRARY_SUFFIX}")
+  LIBRESTORE_SO="${CMAKE_INSTALL_FULL_LIBDIR}/${CMAKE_SHARED_LIBRARY_PREFIX}restore${CMAKE_SHARED_LIBRARY_SUFFIX}"
+  USE_SJLJ=$<BOOL:${USE_SJLJ}>)
 target_include_directories(lisplib PUBLIC include)
 target_include_directories(lisplib PRIVATE src)
 target_link_libraries(lisplib PRIVATE $<$<BOOL:${WITH_TRACING}>:LTTng::UST>)
 set_target_properties(lisplib PROPERTIES PUBLIC_HEADER include/lisp.h)
+
+if(USE_SJLJ AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(lisplib PUBLIC -fno-exceptions -fno-asynchronous-unwind-tables)
+endif()
 
 add_executable(lisp src/main.c)
 target_compile_definitions(lisp PRIVATE DATADIR="${CMAKE_INSTALL_DATADIR}")
