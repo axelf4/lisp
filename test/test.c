@@ -224,7 +224,7 @@ static LispObject eval(struct LispCtx *ctx, const char *s) {
 static void test_eval(void **state) {
 	struct LispCtx *ctx = *state;
 	assert_lisp_equal(ctx, eval(ctx, "\
-(let (mult (fn (x y acc) (if (< y 1) acc (mult x (+ y -1) (+ acc x))))) \
+(let (mult (fn (x y acc) (if (< y 1) acc (mult x (- y 1) (+ acc x))))) \
   (mult 4 3 0))"), TAG_SMI(12));
 }
 

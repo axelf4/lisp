@@ -100,7 +100,7 @@ enum SsaOp : uint8_t {
 	IR_ULOAD, ///< Load upvalue.
 	IR_PLOAD, ///< Load from parent trace.
 
-	IR_ADD,
+	IR_NEG, IR_ADD, IR_SUB,
 	IR_CAR, IR_CDR,
 
 	IR_NUM_OPS
@@ -270,6 +270,10 @@ static union Node comm_swap(union Node x) {
 static IrRef emit_opt(struct JitState *state, union Node x) {
 	/** Drop if true, otherwise fail. */
 #define CONDFOLD(cond) do { if (!(cond)) nyi(state); return 0; } while (0)
+	/** Constant folding. (Assumes x.b is constant.) */
+#define KFOLD(expr) while (!IS_VAR(x.a)) { \
+		uint32_t a = IR_GET(state, x.a).v, b [[maybe_unused]] = IR_GET(state, x.b).v; \
+		return emit_const(state, LISP_INTEGER, expr); }
 
 	switch (x.op) {
 	case IR_SLOAD: return state->slots[x.a];
@@ -287,11 +291,17 @@ static IrRef emit_opt(struct JitState *state, union Node x) {
 	case IR_GLOAD: case IR_ULOAD: break; // Forward loads of globals/upvalues
 	default: goto out_no_cse;
 
+	case IR_NEG: KFOLD(-a); break;
 	case IR_ADD:
 		x = comm_swap(x);
 		if (LISP_EQ(IR_GET(state, x.b).v, TAG_SMI(0))) return x.a;
-		if (!IS_VAR(x.a)) return emit_const(state, LISP_INTEGER,
-			IR_GET(state, x.a).v + IR_GET(state, x.b).v);
+		KFOLD(a + b);
+		break;
+	case IR_SUB:
+		if (LISP_EQ(IR_GET(state, x.b).v, TAG_SMI(0))) return x.a;
+		if (!IS_VAR(x.b)) KFOLD(a - b);
+		if (LISP_EQ(IR_GET(state, x.a).v, TAG_SMI(0)))
+			x = (union Node){ .op = IR_NEG, .a = x.b };
 		break;
 
 	case IR_CAR: case IR_CDR: break; // TODO setc[ad]r
@@ -692,10 +702,22 @@ static void asm_ret(struct RegAlloc *ctx, union Node x) {
 	asm_ret_guard(ctx, x.a);
 }
 
+/** Fixes up 2-operand instruction by moving left operand to destination. */
+static void asm_left(struct RegAlloc *ctx, enum Register dst, Ref ref) {
+	union Node a = IR_GET(ctx->state, ref);
+	if (!IS_VAR(ref)) asm_loadu64(&ctx->as, dst, (uint32_t)a.v);
+	else if (HAS_REG(a)) asm_mov(&ctx->as, dst, a.reg);
+	else reg_use(ctx, ref, 1 << dst);
+}
+
+static void asm_neg(struct RegAlloc *ctx, Ref ref) {
+	enum Register dst = reg_def(ctx, ref, -1);
+	asm_rr(&ctx->as, 0, XI_GRP3, (uint8_t)XG_NEG, dst);
+	asm_left(ctx, dst, IR_GET(ctx->state, ref).a);
+}
+
 static void asm_arith(struct RegAlloc *ctx, enum ImmGrp1 op, Ref ref) {
-	union Node x = IR_GET(ctx->state, ref),
-		a = IR_GET(ctx->state, x.a), b = IR_GET(ctx->state, x.b);
-	assert(IS_VAR(x.a) && "non-folded constant arithmetic op");
+	union Node x = IR_GET(ctx->state, ref), b = IR_GET(ctx->state, x.b);
 
 	asm_guard(ctx, CC_O);
 
@@ -705,10 +727,7 @@ static void asm_arith(struct RegAlloc *ctx, enum ImmGrp1 op, Ref ref) {
 		enum Register src = reg_use(ctx, x.b, ~(1 << dst));
 		asm_rr(&ctx->as, 0, IMM_GRP1_MR(op), src, dst);
 	} else asm_grp1_imm(&ctx->as, 0, op, dst, b.v);
-
-	// Fix up 2-operand instruction by moving left operand to destination
-	if (HAS_REG(a)) asm_mov(&ctx->as, dst, a.reg);
-	else reg_use(ctx, x.a, 1 << dst);
+	asm_left(ctx, dst, x.a);
 }
 
 static void asm_proj(struct RegAlloc *ctx, Ref ref, size_t offset) {
@@ -849,7 +868,9 @@ do_retry:
 		case IR_PHI: asm_phi(&ctx, x); break;
 		default: unreachable();
 
+		case IR_NEG: asm_neg(&ctx, ref); break;
 		case IR_ADD: asm_arith(&ctx, XG_ADD, ref); break;
+		case IR_SUB: asm_arith(&ctx, XG_SUB, ref); break;
 		case IR_CAR: asm_proj(&ctx, ref, offsetof(struct LispPair, car)); break;
 		case IR_CDR: asm_proj(&ctx, ref, offsetof(struct LispPair, cdr)); break;
 		}
@@ -971,6 +992,13 @@ static IrRef record_subr(struct LispCtx *ctx, struct JitState *state, uintptr_t 
 		guard_type(state, &b, LISP_INTEGER);
 		return emit_opt(state, (union Node)
 			{ .op = IR_ADD, .ty = LISP_INTEGER, .a = a, .b = b });
+	case JIT_F_SUB:
+		guard_type(state, &a, LISP_INTEGER);
+		if (x.c == 1) return emit_opt(
+			state, (union Node){ .op = IR_NEG, .ty = LISP_INTEGER, .a = a });
+		guard_type(state, &b, LISP_INTEGER);
+		return emit_opt(state, (union Node)
+			{ .op = IR_SUB, .ty = LISP_INTEGER, .a = a, .b = b });
 
 	case JIT_F_CONSP:
 		guard_type(state, &a, lisp_type(bp[x.a + 2]));

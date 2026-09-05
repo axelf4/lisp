@@ -385,6 +385,16 @@ DEFUN("+", add, (struct LispCtx *ctx, LispObject a, LispObject b)) {
 	return result;
 }
 
+DEFUN_VA("-", sub) {
+	LispObject a = argv[0], b = argv[1];
+	if (argc != 2) { b = a; a = TAG_SMI(0); if (argc != 1) lisp_wrong_num_args(ctx); }
+
+	if (!IS_SMI(a) || !IS_SMI(b)) lisp_wrong_type_arg(ctx);
+	int32_t result;
+	if (ckd_sub(&result, (int32_t)a, (int32_t)b)) throw(1);
+	return result;
+}
+
 DEFUN("<", lt, (struct LispCtx *ctx, LispObject a, LispObject b)) {
 	if (!IS_SMI(a) || !IS_SMI(b)) lisp_wrong_type_arg(ctx);
 	return LISP_BOOL(ctx, (int32_t)a < (int32_t)b);
@@ -427,12 +437,13 @@ struct LispCtx *lisp_new() {
 	Sequal.jit_id = JIT_F_EQ;
 	Slt.jit_id = JIT_F_LT;
 	Sadd.jit_id = JIT_F_ADD;
+	Ssub.jit_id = JIT_F_SUB;
 	Sconsp.jit_id = JIT_F_CONSP;
 	Scar.jit_id = JIT_F_CAR;
 	Scdr.jit_id = JIT_F_CDR;
 	struct LispSubr *subrs[] = {
 		&Seval, &Sprint, &Sequal, &Sgensym,
-		&Scons, &Sconsp, &Scar, &Scdr, &Sadd, &Slt,
+		&Scons, &Sconsp, &Scar, &Scdr, &Sadd, &Ssub, &Slt,
 	};
 	for (size_t i = 0; i < LENGTH(subrs); ++i) lisp_defsubr(ctx, subrs[i]);
 

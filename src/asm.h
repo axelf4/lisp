@@ -83,8 +83,10 @@ enum {
 	XI_JMPs = 0xeb,
 	XI_TESTmi8 = 0xf6,
 	XI_Jcc = 0x80,
+	XI_GRP3 = 0xf7,
 	XI_GRP5 = 0xff,
 };
+enum UnaryGrp3 { XG_NEG = 3 };
 
 /** Emits @a op with operands @a reg and @a rm. */
 static inline void asm_rr(struct Assembler *restrict ctx, bool w, uint8_t op,
@@ -172,7 +174,7 @@ static inline unsigned asm_insn_len(const uint8_t p[static 1]) {
 		[XI_MOVmi] = 0x56,
 
 		[XI_RET] = 0x01, [XI_CALL] = 0x05, [XI_JMP] = 0x05, [XI_JMPs] = 0x02,
-		[XI_TESTmi8] = 0x53, [XI_GRP5] = 0x52,
+		[XI_TESTmi8] = 0x53, [XI_GRP3] = 0x52, [XI_GRP5] = 0x52,
 	}, lut2[] = {
 		[0x38] = 0x30, [0x3a] = 0x30,
 		[XI_Jcc] = 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
