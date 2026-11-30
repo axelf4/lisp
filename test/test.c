@@ -215,9 +215,10 @@ static void test_reader_ignores_whitespace(void **state) {
 }
 
 static LispObject eval(struct LispCtx *ctx, const char *s) {
-	LispObject form;
+	LispObject form, value;
 	assert_int_equal(lisp_read_whole(ctx, s, &form), LISP_READ_OK);
-	return lisp_eval(ctx, form);
+	assert_int_equal(lisp_eval(ctx, form, &value), 0);
+	return value;
 }
 
 static void test_eval(void **state) {

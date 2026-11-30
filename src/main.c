@@ -114,6 +114,12 @@ static char *file_contents(FILE *f, char *buf) {
 	return buf;
 }
 
+static LispObject eval(struct LispCtx *ctx, LispObject form) {
+	int err;
+	LispObject value;
+	if ((err = lisp_eval(ctx, form, &value))) throw(err); else return value;
+}
+
 /** Executes a file of Lisp code named @p filename. */
 static LispObject lisp_load(struct LispCtx *ctx, const char *filename) {
 	char *buf = NULL;
@@ -143,7 +149,7 @@ found:
 	LispObject form, result = LISP_NIL(ctx);
 	const char *s = buf;
 	enum LispReadError err;
-	while (!(err = lisp_read(ctx, &s, &form))) result = lisp_eval(ctx, form);
+	while (!(err = lisp_read(ctx, &s, &form))) result = eval(ctx, form);
 	switch (err) {
 	case LISP_READ_EMPTY: assert(!*s); ok = true; break;
 	default: fprintf(stderr, "lisp_read failed: %d\n", err);
@@ -157,14 +163,17 @@ void do_repl() {
 	puts("Type forms to execute:");
 	char line[256];
 	while (fputs("> ", stdout), fgets(line, sizeof line, stdin)) {
-		LispObject form;
+		LispObject form, value = LISP_NIL(ctx);
 		enum LispReadError error;
-		if ((error = lisp_read_whole(ctx, line, &form)))
+		if ((error = lisp_read_whole(ctx, line, &form))) {
 			fprintf(stderr, "lisp_read failed: %d\n", error);
-		else {
-			lisp_print(ctx, lisp_eval(ctx, form), stdout);
-			putchar('\n');
+			continue;
 		}
+		int err;
+		if ((err = lisp_eval(ctx, form, &value)))
+			fprintf(stderr, "caught error\n");
+		lisp_print(ctx, value, stdout);
+		putchar('\n');
 	}
 }
 

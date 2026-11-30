@@ -249,9 +249,9 @@ struct RunCtx {
 	struct Chunk *volatile chunk; // Pins bytecode via conservative root
 };
 
-static void p_run(void *x) { struct RunCtx *st = x; st->result = vm(st->ctx, st->pc); }
+static void do_run(void *ud) { struct RunCtx *x = ud; x->result = vm(x->ctx, x->pc); }
 
-static LispObject run(struct LispCtx *ctx, struct Chunk *chunk, struct Instruction *pc) {
+static int run(struct LispCtx *ctx, struct Chunk *chunk, struct Instruction *pc, LispObject *value) {
 	uintptr_t *bp = ctx->bp;
 	bp[0] = TAG_OBJ(chunk);
 	bp[1] = (uintptr_t)NULL;
@@ -260,13 +260,13 @@ static LispObject run(struct LispCtx *ctx, struct Chunk *chunk, struct Instructi
 	memset(ctx->hotcounts, JIT_THRESHOLD, sizeof ctx->hotcounts);
 #endif
 
+	int err;
 	struct RunCtx st = { ctx, { pc }, chunk };
-	int err = pcall(&st, p_run);
-	if (!err) return st.result;
+	if (!(err = pcall(&st, do_run))) { *value = st.result; return err; }
 
 	ctx->bp = bp; // Unwind the stack
 	close_uvs(ctx, bp);
-	throw(err); // Rethrow
+	return err;
 }
 
 /** Applies @a function to @a args.
@@ -278,8 +278,8 @@ static LispObject run(struct LispCtx *ctx, struct Chunk *chunk, struct Instructi
  * @return The function return value.
  */
 [[gnu::optimize ("-fnon-call-exceptions")]]
-static LispObject apply(struct LispCtx *ctx, LispObject function, uint8_t n, LispObject args[static n + 1]) {
-	LispObject xs = args[n];
+static LispObject apply(struct LispCtx *ctx, LispObject function, size_t n, LispObject args[static n + 1]) {
+	LispObject xs = args[n], value;
 	switch (lisp_type(function)) {
 	case LISP_SUBROUTINE:
 		struct LispSubr *subr = UNTAG_OBJ(function);
@@ -300,7 +300,8 @@ static LispObject apply(struct LispCtx *ctx, LispObject function, uint8_t n, Lis
 
 	if (n < m || !(is_variadic || NILP(ctx, xs))) die("Wrong number of arguments");
 	ctx->bp[2 + m] = xs;
-	return run(ctx, prototype_chunk(proto), proto->body);
+	int err = run(ctx, prototype_chunk(proto), proto->body, &value);
+	if (err) throw(err); else return value;
 }
 
 #define MAX_LOCAL_VARS 128
@@ -317,7 +318,7 @@ struct Local {
 struct FnState {
 	uint8_t prev_num_regs, vars_beg, num_upvalues, prev_frame_size;
 	bool has_uvs;
-	unsigned children;
+	uint16_t children;
 	struct FnState *prev;
 	uint8_t upvalues[MAX_UPVALUES];
 };
@@ -327,10 +328,11 @@ struct ByteCompCtx {
 	unsigned len, capacity,
 		prototypes; ///< Linked list of function prototype offsets.
 	struct Instruction *insns;
-	struct Table consts;
-	struct FnState *fn;
 	struct LispCtx *lisp_ctx;
+	struct FnState *fn;
+	struct Table consts;
 	struct LispGcCallback gc_callback;
+	union { LispObject form; struct Chunk *chunk; };
 	struct Local vars[MAX_LOCAL_VARS];
 };
 
@@ -435,12 +437,12 @@ static void emit_load_obj(struct ByteCompCtx *ctx, LispObject x, struct Destinat
 	emit(ctx, insn);
 }
 
-enum CompileResult { COMP_OK, COMP_NORETURN };
+enum CompileStatus { COMP_OK, COMP_NORETURN };
 
-static enum CompileResult compile_form(struct ByteCompCtx *ctx, LispObject x, struct Destination dst);
+static enum CompileStatus compile_form(struct ByteCompCtx *ctx, LispObject x, struct Destination dst);
 
-static enum CompileResult compile_progn(struct ByteCompCtx *ctx, LispObject x, struct Destination dst) {
-	enum CompileResult ret;
+static enum CompileStatus compile_progn(struct ByteCompCtx *ctx, LispObject x, struct Destination dst) {
+	enum CompileStatus ret;
 	do {
 		if (!listp(x)) throw(COMP_EXPECTED_LIST);
 		LispObject form = pop(ctx->lisp_ctx, &x);
@@ -511,7 +513,7 @@ static void compile_fn(struct ByteCompCtx *ctx, LispObject x, struct Destination
 }
 
 /** Byte-compiles the form @a x. */
-static enum CompileResult compile_form(struct ByteCompCtx *ctx, LispObject x, struct Destination dst) {
+static enum CompileStatus compile_form(struct ByteCompCtx *ctx, LispObject x, struct Destination dst) {
 	struct LispCtx *lisp_ctx = ctx->lisp_ctx;
 	switch (lisp_type(x)) {
 	case LISP_NIL: case LISP_INTEGER: case LISP_STRING: emit_load_obj(ctx, x, dst); break;
@@ -551,7 +553,7 @@ static enum CompileResult compile_form(struct ByteCompCtx *ctx, LispObject x, st
 				++ctx->num_regs;
 			}
 			ctx->frame_size = MAX(ctx->num_regs, ctx->frame_size);
-			enum CompileResult ret = compile_progn(ctx, x, dst);
+			enum CompileStatus ret = compile_progn(ctx, x, dst);
 			ctx->num_vars = prev_num_vars;
 			return ret;
 		}
@@ -643,44 +645,56 @@ static enum CompileResult compile_form(struct ByteCompCtx *ctx, LispObject x, st
 		if (!IS_SMI(constant->obj)) gc_pin(heap, mark_color, UNTAG_OBJ(constant->obj));
 }
 
-static struct Chunk *compile(struct LispCtx *lisp_ctx, LispObject form) {
-	struct FnState fn;
-	struct ByteCompCtx ctx = {
-		.lisp_ctx = lisp_ctx,
-		.num_regs = 2, // Reserve closure and PC registers
-		.fn = &fn, // Dummy top-level function context
-		.consts = tbl_new(),
-		.gc_callback = { .visit = compile_gc_visit, .next = lisp_ctx->gc_callbacks },
-	};
-	fn.children = fn.vars_beg = fn.has_uvs = 0;
-	lisp_ctx->gc_callbacks = &ctx.gc_callback;
-	if (!compile_form(&ctx, form, (struct Destination) { .reg = 2, .is_return = true })) {
-		if (fn.has_uvs) emit(&ctx, (struct Instruction) { .op = CLO });
-		emit(&ctx, (struct Instruction) { .op = RET, .a = 2 });
+static void do_compile(void *ud) {
+	struct ByteCompCtx *ctx = ud;
+	struct Destination dst = { .reg = 2, .is_return = true };
+	if (!compile_form(ctx, ctx->form, dst)) {
+		if (ctx->fn->has_uvs) emit(ctx, (struct Instruction){ .op = CLO });
+		emit(ctx, (struct Instruction){ .op = RET, .a = 2 });
 	}
-	lisp_ctx->gc_callbacks = ctx.gc_callback.next;
-	fixup_uvs(&ctx);
+	fixup_uvs(ctx);
 
-	struct Chunk *chunk = gc_alloc((struct GcHeap *)lisp_ctx, alignof(struct Chunk),
-		sizeof *chunk + ctx.consts.len * sizeof(LispObject) + ctx.len * sizeof *ctx.insns);
-	*chunk = (struct Chunk) { { chunk->hdr.hdr, LISP_BYTECODE },
-		.num_consts = ctx.consts.len, .count = ctx.len };
+	struct Chunk *chunk = gc_alloc((struct GcHeap *)ctx->lisp_ctx, alignof(struct Chunk),
+		sizeof *chunk + ctx->consts.len * sizeof(LispObject) + ctx->len * sizeof *ctx->insns);
+	*chunk = (struct Chunk){ { chunk->hdr.hdr, LISP_BYTECODE },
+		.num_consts = ctx->consts.len, .count = ctx->len };
 	struct LispEntry *constant;
-	for (size_t i = 0; lisp_tbl_iter_next(&ctx.consts, &i, &constant);)
+	for (size_t i = 0; lisp_tbl_iter_next(&ctx->consts, &i, &constant);)
 		chunk_consts(chunk)[chunk->num_consts - constant->slot] = constant->obj;
-	memcpy(chunk_insns(chunk), ctx.insns, ctx.len * sizeof *ctx.insns);
-	for (size_t p = ctx.prototypes; p;) { // Patch prototype chunk offsets
+	memcpy(chunk_insns(chunk), ctx->insns, ctx->len * sizeof *ctx->insns);
+	for (size_t p = ctx->prototypes; p;) { // Patch prototype chunk offsets
 		struct Prototype *proto = (struct Prototype *)(chunk_insns(chunk) + p);
 		p = proto->offset;
 		proto->offset = (char *)proto - (char *)chunk;
 	}
-
-	lisp_tbl_free(&ctx.consts);
-	free(ctx.insns);
-	return chunk;
+	ctx->chunk = chunk;
 }
 
-LispObject lisp_eval(struct LispCtx *ctx, LispObject form) {
-	struct Chunk *chunk = compile(ctx, form);
-	return run(ctx, chunk, chunk_insns(chunk));
+static struct CompileResult {
+	struct Chunk *chunk;
+	int err;
+} compile(struct LispCtx *ctx, LispObject form) {
+	struct FnState fn;
+	memset(&fn, 0, offsetof(struct FnState, prev));
+	struct ByteCompCtx st;
+	memset(&st, 0, offsetof(struct ByteCompCtx, lisp_ctx));
+	st.num_regs = 2; // Reserve closure and PC registers
+	st.lisp_ctx = ctx;
+	st.fn = &fn; // Dummy top-level function context
+	st.consts = tbl_new();
+	st.gc_callback = (struct LispGcCallback){ compile_gc_visit, ctx->gc_callbacks };
+	st.form = form;
+
+	ctx->gc_callbacks = &st.gc_callback;
+	int err = pcall(&st, do_compile);
+	ctx->gc_callbacks = st.gc_callback.next;
+	lisp_tbl_free(&st.consts);
+	free(st.insns);
+	return (struct CompileResult){ st.chunk, err };
+}
+
+int lisp_eval(struct LispCtx *ctx, LispObject form, LispObject *value) {
+	struct CompileResult x;
+	return (x = compile(ctx, form)).err ? x.err
+		: run(ctx, x.chunk, chunk_insns(x.chunk), value);
 }

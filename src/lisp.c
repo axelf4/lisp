@@ -323,7 +323,11 @@ void lisp_defsubr(struct LispCtx *ctx, const struct LispSubr *subr) {
 	sym->value = TAG_OBJ(x);
 }
 
-DEFUN("eval", eval, (struct LispCtx *ctx, LispObject form)) { return lisp_eval(ctx, form); }
+DEFUN("eval", eval, (struct LispCtx *ctx, LispObject form)) {
+	int err;
+	LispObject value;
+	if ((err = lisp_eval(ctx, form, &value))) throw(err); else return value;
+}
 
 DEFUN("print", print, (struct LispCtx *ctx, LispObject x)) {
 	lisp_print(ctx, x, stdout);

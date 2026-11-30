@@ -6,7 +6,7 @@
 #include "util.c"
 #include "phf.c"
 
-LispObject lisp_eval(struct LispCtx *, LispObject) { unreachable(); }
+int lisp_eval(struct LispCtx *, LispObject, LispObject *) { unreachable(); }
 
 #define KW_FIRST fquote
 #define KW_LAST ffn

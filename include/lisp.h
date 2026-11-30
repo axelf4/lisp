@@ -148,8 +148,14 @@ enum LispReadError lisp_read(struct LispCtx *ctx, const char **s, LispObject *re
 
 enum LispReadError lisp_read_whole(struct LispCtx *ctx, const char *s, LispObject *result);
 
-/** Evaluates @a form. */
-LispObject lisp_eval(struct LispCtx *ctx, LispObject form);
+/** Evaluates @a form in an empty lexical environment.
+ *
+ * @param ctx Lisp context.
+ * @param form Object meant to be evaluated.
+ * @param[out] value Value yielded by the evaluation of @p form.
+ * @return Zero if @p form exits normally or the thrown error code.
+ */
+int lisp_eval(struct LispCtx *ctx, LispObject form, LispObject *value);
 
 /** Outputs the printed representation of @p object to @p stream. */
 void lisp_print(struct LispCtx *ctx, LispObject object, FILE *stream);
