@@ -92,7 +92,7 @@ extern "C" {
 #define DEFUN(lname, cname, args)									\
 	static LispObject _ ## cname args;								\
 	DEFUN_VA(lname, cname) {										\
-		if (argc != VA_COUNT args - 1) throw(1);					\
+		if (argc != VA_COUNT args - 1) lisp_wrong_num_args(ctx);	\
 		return _ ## cname(LISP_CAT(_LISP_ARGS_, VA_COUNT args));	\
 	}																\
 	static LispObject _ ## cname args
@@ -227,6 +227,8 @@ struct LispSubr {
 
 /** Defines the symbol for @a fn at start-up time. */
 void lisp_defsubr(struct LispCtx *ctx, const struct LispSubr *subr);
+
+[[noreturn]] void lisp_wrong_num_args(struct LispCtx *ctx);
 
 #ifdef __cplusplus
 }

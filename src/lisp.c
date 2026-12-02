@@ -323,6 +323,19 @@ void lisp_defsubr(struct LispCtx *ctx, const struct LispSubr *subr) {
 	sym->value = TAG_OBJ(x);
 }
 
+void lisp_error(struct LispCtx *ctx, const char *msg) {
+	LispObject err = lisp_intern(ctx, strlen(msg), msg);
+
+	ctx->last_err = GC_COMPRESS(err);
+	throw(1);
+}
+void lisp_wrong_num_args(struct LispCtx *ctx) {
+	lisp_error(ctx, "wrong-number-of-arguments");
+}
+static void lisp_wrong_type_arg(struct LispCtx *ctx) {
+	lisp_error(ctx, "wrong-type-argument");
+}
+
 DEFUN("eval", eval, (struct LispCtx *ctx, LispObject form)) {
 	int err;
 	LispObject value;
@@ -364,8 +377,8 @@ DEFUN("car", car, (struct LispCtx *ctx, LispObject x)) { return lisp_car(ctx, x)
 
 DEFUN("cdr", cdr, (struct LispCtx *ctx, LispObject x)) { return lisp_cdr(ctx, x); }
 
-DEFUN("+", add, (struct LispCtx *, LispObject a, LispObject b)) {
-	if (!(IS_SMI(a) && IS_SMI(b))) throw(1);
+DEFUN("+", add, (struct LispCtx *ctx, LispObject a, LispObject b)) {
+	if (!IS_SMI(a) || !IS_SMI(b)) lisp_wrong_type_arg(ctx);
 	int32_t result;
 	if (ckd_add(&result, (int32_t) a, (int32_t) b))
 		throw(1);
@@ -373,7 +386,7 @@ DEFUN("+", add, (struct LispCtx *, LispObject a, LispObject b)) {
 }
 
 DEFUN("<", lt, (struct LispCtx *ctx, LispObject a, LispObject b)) {
-	if (!(IS_SMI(a) && IS_SMI(b))) throw(1);
+	if (!IS_SMI(a) || !IS_SMI(b)) lisp_wrong_type_arg(ctx);
 	return LISP_BOOL(ctx, (int32_t)a < (int32_t)b);
 }
 

@@ -100,6 +100,7 @@ struct LispCtx {
 	struct Upvalue *upvalues; ///< Sorted list of open upvalues.
 	struct LispGcCallback *gc_callbacks;
 	uint32_t next_gensym;
+	struct LispRef last_err;
 
 #if ENABLE_JIT
 	unsigned char hotcounts[64];
@@ -228,6 +229,8 @@ struct Closure {
 	struct Upvalue *upvalues[];
 	// TODO Add plist as an alternative to https://zenodo.org/records/6228797
 };
+
+[[noreturn]] void lisp_error(struct LispCtx *ctx, const char *msg);
 
 struct LispEntry {
 	LispObject obj;

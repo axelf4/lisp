@@ -37,7 +37,7 @@ static uint8_t bind_rest(struct LispCtx *ctx, struct Prototype *prototype,
 	uint8_t arity = prototype->arity, nargs = arity & ~PROTO_VARIADIC;
 
 	if (LIKELY(n == arity)) return n;
-	if (!(arity & PROTO_VARIADIC) || n < nargs) die("Wrong number of arguments");
+	if (!(arity & PROTO_VARIADIC) || n < nargs) lisp_wrong_num_args(ctx);
 	LispObject rest = NIL(ctx);
 	while (n > nargs) rest = lisp_cons(ctx, bp[2 + --n], rest);
 	bp[2 + n++] = rest;
@@ -160,7 +160,7 @@ static LispObject vm(struct LispCtx *ctx, struct Instruction *pc) {
 			bind_rest(ctx, closure->prototype, bp = frame, insn.c);
 			pc = closure->prototype->body;
 			break;
-		default: die("Bad function");
+		default: lisp_error(ctx, "invalid-function");
 		}
 		NEXT;
 	}
@@ -178,7 +178,7 @@ static LispObject vm(struct LispCtx *ctx, struct Instruction *pc) {
 			for (unsigned i = 0; i < n; ++i) bp[2 + i] = frame[2 + i];
 			pc = closure->prototype->body;
 			NEXT;
-		default: die("Bad function");
+		default: lisp_error(ctx, "invalid-function");
 		}
 	}
 	DEFINE_OP(RET) {
@@ -264,6 +264,7 @@ static int run(struct LispCtx *ctx, struct Chunk *chunk, struct Instruction *pc,
 	struct RunCtx st = { ctx, { pc }, chunk };
 	if (!(err = pcall(&st, do_run))) { *value = st.result; return err; }
 
+	*value = GC_DECOMPRESS(ctx, ctx->last_err);
 	ctx->bp = bp; // Unwind the stack
 	close_uvs(ctx, bp);
 	return err;
@@ -286,7 +287,7 @@ static LispObject apply(struct LispCtx *ctx, LispObject function, size_t n, Lisp
 		if (!NILP(ctx, xs)) die("TODO");
 		return subr->f(ctx, n, args);
 	case LISP_CLOSURE: break;
-	default: throw(1);
+	default: lisp_error(ctx, "invalid-function");
 	}
 	struct Prototype *proto = ((struct Closure *) UNTAG_OBJ(function))->prototype;
 	bool is_variadic = proto->arity & PROTO_VARIADIC;
@@ -298,7 +299,7 @@ static LispObject apply(struct LispCtx *ctx, LispObject function, size_t n, Lisp
 	memcpy(ctx->bp + 2, args, n * sizeof *args);
 	while (n < m && !NILP(ctx, xs)) ctx->bp[2 + n++] = pop(ctx, &xs);
 
-	if (n < m || !(is_variadic || NILP(ctx, xs))) die("Wrong number of arguments");
+	if (n < m || !(is_variadic || NILP(ctx, xs))) lisp_wrong_num_args(ctx);
 	ctx->bp[2 + m] = xs;
 	int err = run(ctx, prototype_chunk(proto), proto->body, &value);
 	if (err) throw(err); else return value;
@@ -694,7 +695,7 @@ static struct CompileResult {
 }
 
 int lisp_eval(struct LispCtx *ctx, LispObject form, LispObject *value) {
-	struct CompileResult x;
-	return (x = compile(ctx, form)).err ? x.err
-		: run(ctx, x.chunk, chunk_insns(x.chunk), value);
+	struct CompileResult x = compile(ctx, form);
+	if (UNLIKELY(x.err)) { *value = GC_DECOMPRESS(ctx, ctx->last_err); return x.err; }
+	return run(ctx, x.chunk, chunk_insns(x.chunk), value);
 }
