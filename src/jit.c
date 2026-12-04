@@ -61,6 +61,7 @@
 #define MAX_TRACE_LEN 512
 #define MAX_SNAPSHOTS 64
 #define MAX_SNAPSHOT_ENTRIES UINT8_MAX
+#define MAX_CHILD 100 ///< Maximum number of side traces per root trace.
 #define TRACE_ATTEMPTS 4 ///< Number of times to try to compile a trace.
 #define SIDE_TRACE_THRESHOLD 5
 
@@ -80,14 +81,10 @@
 #define ASM_HIWATER 64 ///< Max number of bytes assembled between overflow checks.
 
 typedef uint16_t Ref; ///< Reference to a virtual or constant of a trace.
-typedef uint32_t IrRef;
-typedef uint32_t RegSet;
+typedef uint32_t IrRef, RegSet;
 static_assert(NUM_REGS <= CHAR_BIT * sizeof(RegSet));
 
-enum {
-	TY_ANY = LISP_INTEGER + 1,
-	TY_RET_ADDR,
-};
+enum { TY_ANY = LISP_INTEGER + 1, TY_RET_ADDR };
 
 enum SsaOp : uint8_t {
 	// Comparisons are ordered such that flipping the LSB inverts them
@@ -158,11 +155,12 @@ enum TraceLink {
 struct LispTrace {
 	void (*f)(); ///< Machine code entry point.
 	uint16_t len;
-	uint8_t num_consts, num_snapshots, num_spill_slots;
+	uint8_t num_consts, num_snapshots, num_spill_slots, num_children;
 	uint32_t mcode_size,
 		mcode_tail; ///< Offset from #f to end of machine code block.
 	struct Instruction *start_pc; ///< Starting PC if root trace.
-	struct LispTrace *next; ///< Side trace list.
+	struct LispTrace *next, ///< Side trace list.
+		*root;
 	alignas(union Node) char data[];
 };
 
@@ -884,6 +882,7 @@ do_retry:
 		if (ckd_addassign(&ctx.num_spill_slots, state->parent->num_spill_slots))
 			goto err_free_trace;
 		dsp = ctx.num_spill_slots * sizeof(LispObject);
+		++state->parent->root->num_children;
 		[[fallthrough]];
 	case TRACE_LINK_UPREC: // Patch tail
 		struct Assembler as = { ctx.end -= dsp > INT8_MAX ? 0 : dsp ? 3 : 7, NULL };
@@ -907,6 +906,7 @@ do_retry:
 		.mcode_tail = ctx.as.buf - ASM_HIWATER + MCODE_CAPACITY - ctx.as.p,
 		.start_pc = state->start_pc,
 		.next = state->parent ? state->parent->next : NULL,
+		.root = state->parent ? state->parent->root : result,
 	};
 	char *p = result->data;
 	size_t size = len * sizeof *state->trace;
@@ -926,7 +926,7 @@ err: if (mprotect(ALIGN_PAGE(state->as.p), 1, PROT_EXEC)) die("mprotect failed")
 }
 
 static void penalize(struct JitState *state) {
-	if (state->parent) return; // Handled in side_exit_handler_inner()
+	if (state->parent) return; // Handled in restore_snapshot()
 
 	struct Penalty *slot = state->penalties, *end = slot + LENGTH(state->penalties);
 	do if (slot->pc == state->start_pc) goto found; while (++slot < end);
@@ -1126,7 +1126,7 @@ void jit_flush(struct LispCtx *ctx) {
 	ctx->jit_state->num_traces = 0;
 }
 
-static struct SideExitResult side_exit_handler_inner(struct LispCtx *ctx, uintptr_t *regs) {
+static struct SideExitResult restore_snapshot(struct LispCtx *ctx, uintptr_t *regs) {
 	struct LispTrace *trace = ctx->current_trace;
 	uint8_t exit_num = *regs;
 	union Node *insns = (union Node *) trace->data;
@@ -1158,7 +1158,8 @@ static struct SideExitResult side_exit_handler_inner(struct LispCtx *ctx, uintpt
 		}
 		state->bp += (state->base_offset = snapshot->base_offset);
 
-		if (snapshot->hotcount >= SIDE_TRACE_THRESHOLD + TRACE_ATTEMPTS) {
+		if (snapshot->hotcount >= SIDE_TRACE_THRESHOLD + TRACE_ATTEMPTS
+			|| UNLIKELY(trace->root->num_children >= MAX_CHILD)) {
 			should_record = false;
 			assemble_trace(state, TRACE_LINK_INTERPR);
 		}
@@ -1186,7 +1187,7 @@ struct SideExitResult trace_exec(struct LispCtx *ctx, struct LispTrace *trace) {
 		".globl side_exit_interpr\n\t"
 		"side_exit_interpr:"
 		: "=a" (result.pc), "=d" (result.rdx)
-		: "r" (ctx2), [f] "rm" (trace->f), [inner] "i" (side_exit_handler_inner)
+		: "r" (ctx2), [f] "rm" (trace->f), [inner] "i" (restore_snapshot)
 		: "rcx", "rbx", "rsi", "rdi",
 #if !PRESERVE_FRAME_POINTER
 		"rbp",
