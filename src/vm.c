@@ -284,7 +284,12 @@ static LispObject apply(struct LispCtx *ctx, LispObject function, size_t n, Lisp
 	switch (lisp_type(function)) {
 	case LISP_SUBROUTINE:
 		struct LispSubr *subr = UNTAG_OBJ(function);
-		if (!NILP(ctx, xs)) die("TODO");
+		if (!NILP(ctx, xs)) {
+			memcpy(ctx->bp, args, n * sizeof *args);
+			args = ctx->bp;
+			do args[n++] = pop(ctx, &xs); while (!NILP(ctx, xs));
+			if (n > MAX_FRAME) lisp_wrong_num_args(ctx);
+		}
 		return subr->f(ctx, n, args);
 	case LISP_CLOSURE: break;
 	default: lisp_error(ctx, "invalid-function");
