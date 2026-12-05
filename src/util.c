@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <assert.h>
 
 #ifndef USE_SJLJ
 #define USE_SJLJ !__GCC_HAVE_DWARF2_CFI_ASM
@@ -73,18 +74,14 @@ static _Unwind_Reason_Code eh_personality(int version, _Unwind_Action actions,
 
 	if (actions & _UA_SEARCH_PHASE) return _URC_HANDLER_FOUND;
 	else if (actions & _UA_CLEANUP_PHASE) {
-		// Without unwind-protect or equivalent there is no cleanup to do
-		if (!(actions & _UA_HANDLER_FRAME) || actions & _UA_FORCE_UNWIND)
-			return _URC_CONTINUE_UNWIND;
-
-		unsigned errcode;
-		if ((exception_class ^ CLASS) >> 32) { // Foreign exception
-			_Unwind_DeleteException(exception_object);
-			errcode = -1;
-		} else errcode = exception_class & 0xffffffff;
+		unsigned errcode = (exception_class ^ CLASS) >> 32
+			? (unsigned)-1 // Foreign exception
+			: exception_class & 0xffffffff;
+		assert(!(actions & _UA_FORCE_UNWIND));
+		_Unwind_DeleteException(exception_object);
 
 		void pcall_landing_pad();
-		_Unwind_SetIP(context, (_Unwind_Ptr) pcall_landing_pad);
+		_Unwind_SetIP(context, (_Unwind_Word)pcall_landing_pad);
 		_Unwind_SetGR(context, /* %rax */ 0, errcode);
 		return _URC_INSTALL_CONTEXT;
 	} else unreachable();
