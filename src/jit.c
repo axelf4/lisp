@@ -45,6 +45,7 @@
 #include <stdckdint.h>
 #include <stdio.h>
 #include <assert.h>
+#include <unwind.h>
 #include "vm.h"
 #include "asm.h"
 #include "lisp_tracepoint.h"
@@ -80,6 +81,11 @@
 #define REG_ALL (((1 << NUM_REGS) - 1) & ~(1 << rsp | 1 << REG_LISP_CTX))
 #endif
 #define ASM_HIWATER 64 ///< Max number of bytes assembled between overflow checks.
+
+#define DW_EH_PE_absptr 0
+#define DW_EH_PE_udata4 0x03
+#define DW_EH_PE_pcrel 0x10
+#define RA 16 ///< DWARF Return Address register number.
 
 typedef uint16_t Ref; ///< Reference to a virtual or constant of a trace.
 typedef uint32_t IrRef, RegSet;
@@ -439,6 +445,44 @@ static void peel_loop(struct JitState *state) {
 	}
 }
 
+static _Unwind_Reason_Code jit_personality(int version, _Unwind_Action actions,
+	_Unwind_Exception_Class exception_class, struct _Unwind_Exception *exception_object,
+	struct _Unwind_Context *context) {
+	if (UNLIKELY(version != 1)) return _URC_FATAL_PHASE1_ERROR;
+
+	return 0;
+}
+
+/** Call frame information .eh_frame section. */
+static const struct [[gnu::packed]] EhFrame {
+	alignas(void *) struct [[gnu::packed]] {
+		uint32_t length, cie_id;
+		uint8_t version;
+		char augmentation[4];
+		uint8_t code_alignment_factor, data_alignment_factor,
+			return_address_register, augmentation_size;
+		struct [[gnu::packed]] {
+			uint8_t personality_enc;
+			_Unwind_Personality_Fn personality_routine;
+			uint8_t code_enc;
+		} aug;
+	} cie; ///< Common Information Entry (CIE).
+	alignas(void *) struct [[gnu::packed]] {
+		uint32_t length, cie_pointer;
+		uint32_t initial_location, address_range;
+		// No call frame instructions; handled by jit_personality()
+	} fde; ///< Frame Description Entry (FDE).
+	alignas(void *) uint32_t length;
+} eh_frame = {
+	{ sizeof eh_frame.cie - sizeof eh_frame.length, 0, 1, "zPR", 1, 1, RA,
+	  sizeof eh_frame.cie.aug, { DW_EH_PE_absptr, NULL, DW_EH_PE_pcrel | DW_EH_PE_udata4 } },
+	{ sizeof eh_frame.fde - sizeof eh_frame.length,
+	  offsetof(struct EhFrame, fde.cie_pointer),
+	  sizeof eh_frame - offsetof(struct EhFrame, fde.initial_location),
+	  MCODE_CAPACITY - sizeof eh_frame },
+	0
+};
+
 struct RegAlloc {
 	struct Assembler as;
 	struct JitState *state;
@@ -563,7 +607,7 @@ static void asm_exit_trampolines(struct Assembler *restrict as) {
 #define EXIT_TRAMPOLINE(end, exit_num) ((end) - 7 - 4 * (exit_num))
 /** Emits a conditional jump to the side exit trampoline. */
 static void asm_guard(struct RegAlloc *ctx, enum Cc cc) {
-	uint8_t *end = ctx->as.buf - ASM_HIWATER + MCODE_CAPACITY,
+	uint8_t *end = ctx->as.buf - sizeof eh_frame - ASM_HIWATER + MCODE_CAPACITY,
 		*target = EXIT_TRAMPOLINE(end, ctx->snapshot_idx);
 	asm_write32(&ctx->as, REL32(ctx->as.p, target));
 	*--ctx->as.p = XI_Jcc | cc;
@@ -765,6 +809,12 @@ static void patch_exit(struct LispTrace *parent, uint8_t exit_num, struct LispTr
 	__builtin___clear_cache(beg, end);
 }
 
+void __register_frame(const void *);
+void __deregister_frame(const void *);
+
+struct dwarf_eh_bases { uintptr_t tbase, dbase, func; };
+void *_Unwind_Find_FDE(const void *pc, struct dwarf_eh_bases *bases);
+
 static struct LispTrace *assemble_trace(struct JitState *state, enum TraceLink link_type) {
 	state->need_snapshot = true, take_snapshot(state);
 	if (link_type == TRACE_LINK_LOOP) peel_loop(state);
@@ -778,7 +828,13 @@ static struct LispTrace *assemble_trace(struct JitState *state, enum TraceLink l
 		if (false) err_realloc:
 			if (mprotect(ALIGN_PAGE(state->as.p), 1, PROT_EXEC)) die("mprotect failed");
 		if (!LIKELY(asm_init(&state->as))) return NULL;
-		state->as.buf += ASM_HIWATER;
+		memcpy(state->as.buf, &eh_frame, sizeof eh_frame);
+		((struct EhFrame *)state->as.buf)->cie.aug.personality_routine = jit_personality;
+		__register_frame(&((struct EhFrame *)state->as.buf)->fde);
+		struct dwarf_eh_bases bases [[maybe_unused]];
+		assert(_Unwind_Find_FDE((struct EhFrame *)state->as.buf + 1, &bases)
+			&& "bad unwind table registration");
+		state->as.buf += sizeof eh_frame + ASM_HIWATER;
 		asm_exit_trampolines(&state->as);
 	}
 	bool is_pload_ok = false;
@@ -929,7 +985,7 @@ do_retry:
 		.num_snapshots = state->num_snapshots,
 		.num_spill_slots = ctx.num_spill_slots,
 		.mcode_size = ctx.end - ctx.as.p,
-		.mcode_tail = ctx.as.buf - ASM_HIWATER + MCODE_CAPACITY - ctx.as.p,
+		.mcode_tail = ctx.as.buf - sizeof eh_frame - ASM_HIWATER + MCODE_CAPACITY - ctx.as.p,
 		.start_pc = state->start_pc,
 		.next = state->parent ? state->parent->next : NULL,
 		.root = state->parent ? state->parent->root : result,
@@ -941,7 +997,6 @@ do_retry:
 	memcpy(p, state->snapshots, size = state->num_snapshots * sizeof *state->snapshots);
 	p += size;
 	memcpy(p, state->stack_entries, state->num_stack_entries * sizeof *state->stack_entries);
-	// TODO Register FDE for mcode with __register_frame()
 
 	state->as = ctx.as;
 	if (state->parent) patch_exit(state->parent, state->side_exit_num, result);
