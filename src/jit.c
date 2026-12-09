@@ -445,41 +445,36 @@ static void peel_loop(struct JitState *state) {
 	}
 }
 
-static _Unwind_Reason_Code jit_personality(int version, _Unwind_Action actions,
-	_Unwind_Exception_Class exception_class, struct _Unwind_Exception *exception_object,
-	struct _Unwind_Context *context) {
-	if (UNLIKELY(version != 1)) return _URC_FATAL_PHASE1_ERROR;
-
-	return 0;
-}
-
 /** Call frame information .eh_frame section. */
 static const struct [[gnu::packed]] EhFrame {
 	alignas(void *) struct [[gnu::packed]] {
 		uint32_t length, cie_id;
 		uint8_t version;
-		char augmentation[4];
+		char augmentation[5];
 		uint8_t code_alignment_factor, data_alignment_factor,
 			return_address_register, augmentation_size;
 		struct [[gnu::packed]] {
 			uint8_t personality_enc;
 			_Unwind_Personality_Fn personality_routine;
-			uint8_t code_enc;
+			uint8_t code_enc, lsda_enc;
 		} aug;
 	} cie; ///< Common Information Entry (CIE).
 	alignas(void *) struct [[gnu::packed]] {
 		uint32_t length, cie_pointer;
 		uint32_t initial_location, address_range;
+		uint8_t augmentation_size;
+		void *lsda;
 		// No call frame instructions; handled by jit_personality()
 	} fde; ///< Frame Description Entry (FDE).
 	alignas(void *) uint32_t length;
 } eh_frame = {
-	{ sizeof eh_frame.cie - sizeof eh_frame.length, 0, 1, "zPR", 1, 1, RA,
-	  sizeof eh_frame.cie.aug, { DW_EH_PE_absptr, NULL, DW_EH_PE_pcrel | DW_EH_PE_udata4 } },
+	{ sizeof eh_frame.cie - sizeof eh_frame.length, 0, 1, "zPRL", 1, 1, RA,
+	  sizeof eh_frame.cie.aug,
+	  { DW_EH_PE_absptr, NULL, DW_EH_PE_pcrel | DW_EH_PE_udata4, DW_EH_PE_absptr } },
 	{ sizeof eh_frame.fde - sizeof eh_frame.length,
 	  offsetof(struct EhFrame, fde.cie_pointer),
 	  sizeof eh_frame - offsetof(struct EhFrame, fde.initial_location),
-	  MCODE_CAPACITY - sizeof eh_frame },
+	  MCODE_CAPACITY - sizeof eh_frame, sizeof eh_frame.fde.lsda, NULL },
 	0
 };
 
@@ -815,7 +810,33 @@ void __deregister_frame(const void *);
 struct dwarf_eh_bases { uintptr_t tbase, dbase, func; };
 void *_Unwind_Find_FDE(const void *pc, struct dwarf_eh_bases *bases);
 
-static struct LispTrace *assemble_trace(struct JitState *state, enum TraceLink link_type) {
+[[noreturn, gnu::naked]] static void unwind_stub() {
+	// Why cannot this guy pop the stack?
+	__asm__ (
+		"push ax\n\t"
+		"jmp side_exit_interpr"
+	);
+}
+
+static _Unwind_Reason_Code jit_personality(int version, _Unwind_Action actions,
+	_Unwind_Exception_Class exception_class, struct _Unwind_Exception *,
+	struct _Unwind_Context *context) {
+	if (UNLIKELY(version != 1)) return _URC_FATAL_PHASE1_ERROR;
+
+	if (actions & _UA_SEARCH_PHASE) return _URC_HANDLER_FOUND;
+	else if (actions & _UA_CLEANUP_PHASE) {
+		struct LispCtx *ctx = _Unwind_GetLanguageSpecificData(context);
+		_Unwind_Word addr = _Unwind_GetIP(context); // Return address *after* call
+		unsigned int exit_num = 0;
+
+		_Unwind_SetGR(context, rax, exit_num);
+		_Unwind_SetIP(context, (_Unwind_Word)unwind_stub);
+		return _URC_INSTALL_CONTEXT;
+	} else unreachable();
+}
+
+static struct LispTrace *assemble_trace(struct LispCtx *lisp_ctx, enum TraceLink link_type) {
+	struct JitState *state = lisp_ctx->jit_state;
 	state->need_snapshot = true, take_snapshot(state);
 	if (link_type == TRACE_LINK_LOOP) peel_loop(state);
 	if (UNLIKELY(state->is_aborted)) return NULL;
@@ -829,12 +850,13 @@ static struct LispTrace *assemble_trace(struct JitState *state, enum TraceLink l
 			if (mprotect(ALIGN_PAGE(state->as.p), 1, PROT_EXEC)) die("mprotect failed");
 		if (!LIKELY(asm_init(&state->as))) return NULL;
 #if !USE_SJLJ
-		memcpy(state->as.buf, &eh_frame, sizeof eh_frame);
-		((struct EhFrame *)state->as.buf)->cie.aug.personality_routine = jit_personality;
-		__register_frame(&((struct EhFrame *)state->as.buf)->fde);
+		struct EhFrame *p = (struct EhFrame *)state->as.buf;
+		memcpy(p, &eh_frame, sizeof eh_frame);
+		p->cie.aug.personality_routine = jit_personality;
+		p->fde.lsda = lisp_ctx;
+		__register_frame(&p->fde);
 		struct dwarf_eh_bases bases [[maybe_unused]];
-		assert(_Unwind_Find_FDE((struct EhFrame *)state->as.buf + 1, &bases)
-			&& "bad unwind table registration");
+		assert(_Unwind_Find_FDE(p + 1, &bases) && "bad unwind table registration");
 #endif
 		state->as.buf += sizeof eh_frame + ASM_HIWATER;
 		asm_exit_trampolines(&state->as);
@@ -1170,7 +1192,7 @@ bool jit_record(struct LispCtx *ctx, struct Instruction *pc, LispObject *bp) {
 				= state->base_offset ? TRACE_LINK_UPREC : TRACE_LINK_LOOP;
 			struct LispTrace *trace;
 			if (UNLIKELY(state->num_traces >= LENGTH(*ctx->traces))
-				|| !(trace = assemble_trace(state, link_type))) break;
+				|| !(trace = assemble_trace(ctx, link_type))) break;
 			uint16_t trace_num = state->num_traces++;
 			(*ctx->traces)[trace_num] = trace;
 			pc[-1] = (struct Instruction) { .op = FHDR_JIT, .b = trace_num };
@@ -1182,7 +1204,7 @@ bool jit_record(struct LispCtx *ctx, struct Instruction *pc, LispObject *bp) {
 		if (!state->parent) { nyi(state); break; } // Await side trace
 		guard_value(state, state->bp, *bp);
 		state->link = (*ctx->traces)[x.b];
-		assemble_trace(state, TRACE_LINK_ROOT);
+		assemble_trace(ctx, TRACE_LINK_ROOT);
 		return false;
 	default:
 		lttng_ust_tracepoint(lisp, record_nyi, x.op);
@@ -1245,7 +1267,7 @@ static struct SideExitResult restore_snapshot(struct LispCtx *ctx, uintptr_t *re
 		if (snapshot->hotcount >= SIDE_TRACE_THRESHOLD + TRACE_ATTEMPTS
 			|| UNLIKELY(trace->root->num_children >= MAX_CHILD)) {
 			should_record = false;
-			assemble_trace(state, TRACE_LINK_INTERPR);
+			assemble_trace(ctx, TRACE_LINK_INTERPR);
 		}
 	}
 
