@@ -810,27 +810,22 @@ void __deregister_frame(const void *);
 struct dwarf_eh_bases { uintptr_t tbase, dbase, func; };
 void *_Unwind_Find_FDE(const void *pc, struct dwarf_eh_bases *bases);
 
-[[noreturn, gnu::naked]] static void unwind_stub() {
-	// Why cannot this guy pop the stack?
-	__asm__ (
-		"push ax\n\t"
-		"jmp side_exit_interpr"
-	);
-}
-
 static _Unwind_Reason_Code jit_personality(int version, _Unwind_Action actions,
-	_Unwind_Exception_Class exception_class, struct _Unwind_Exception *,
+	_Unwind_Exception_Class, struct _Unwind_Exception *exception_object,
 	struct _Unwind_Context *context) {
 	if (UNLIKELY(version != 1)) return _URC_FATAL_PHASE1_ERROR;
 
 	if (actions & _UA_SEARCH_PHASE) return _URC_HANDLER_FOUND;
 	else if (actions & _UA_CLEANUP_PHASE) {
-		struct LispCtx *ctx = _Unwind_GetLanguageSpecificData(context);
-		_Unwind_Word addr = _Unwind_GetIP(context); // Return address *after* call
-		unsigned int exit_num = 0;
+		struct LispCtx *ctx = (struct LispCtx *)_Unwind_GetGR(context, REG_LISP_CTX);
 
-		_Unwind_SetGR(context, rax, exit_num);
-		_Unwind_SetIP(context, (_Unwind_Word)unwind_stub);
+		/* struct LispCtx *ctx2 = _Unwind_GetLanguageSpecificData(context); */
+		/* assert(ctx2 == ctx); */
+
+		_Unwind_SetGR(context, /* %rax */ 0, ctx->current_trace->num_spill_slots);
+		_Unwind_SetGR(context, /* %rdx */ 1, (_Unwind_Word)exception_object);
+		void jit_unwind_stub();
+		_Unwind_SetIP(context, (_Unwind_Word)jit_unwind_stub);
 		return _URC_INSTALL_CONTEXT;
 	} else unreachable();
 }
@@ -1278,7 +1273,11 @@ static struct SideExitResult restore_snapshot(struct LispCtx *ctx, uintptr_t *re
 struct SideExitResult trace_exec(struct LispCtx *ctx, struct LispTrace *trace) {
 	register struct LispCtx *ctx2 __asm__ (STR(REG_LISP_CTX)) = ctx;
 	struct SideExitResult result;
-	__asm__ volatile ("jmp %[f]\n\t"
+	__asm__ volatile goto ("jmp %[f]\n\t"
+		".globl jit_unwind_stub\n\t"
+		"jit_unwind_stub:\n\t"
+		"lea rsp, [rsp+8*rax]\n\t"
+		"jmp %l[err]\n\t"
 		".p2align 4\n\t"
 		".globl side_exit_handler\n\t"
 		"side_exit_handler:\n\t"
@@ -1298,9 +1297,11 @@ struct SideExitResult trace_exec(struct LispCtx *ctx, struct LispTrace *trace) {
 #if !PRESERVE_FRAME_POINTER
 		"rbp",
 #endif
-		"r8", "r9", "r10", "r11", "r12", "r13", "r14", "cc", "memory", "redzone");
+		"r8", "r9", "r10", "r11", "r12", "r13", "r14", "cc", "memory", "redzone"
+		: err);
 	ctx->current_trace = NULL;
 	return result;
+[[gnu::cold]] err: _Unwind_Resume(result.exception_object); unreachable();
 }
 
 void trace_trace(struct GcHeap *heap, bool mark_color, struct LispTrace *trace) {
