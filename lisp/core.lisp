@@ -97,3 +97,5 @@
   (if (cdr conds)
       `(if ,(car conds) (and ,@(cdr conds)))
     (if conds (car conds) t)))
+
+(def (id x) x)

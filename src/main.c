@@ -11,6 +11,12 @@
 #include <lisp.h>
 #include "util.h"
 
+/** Loops over @p list with @p var bound to each car from it, in turn. */
+#define DOLIST(ctx, var, list)									\
+	for (LispObject _tail = (list), var;						\
+			var = lisp_car(ctx, _tail), !LISP_NILP(ctx, _tail); \
+			_tail = lisp_cdr(ctx, _tail))
+
 #define STRING(s) (struct Str){ sizeof(s) - 1, s }
 #define STDLIB_LANDMARK "lisp/core.lisp"
 
@@ -128,8 +134,7 @@ static LispObject lisp_load(struct LispCtx *ctx, const char *filename) {
 	if (!strcmp(filename, "-")) { f = stdin; goto found; }
 	size_t filename_len = strlen(filename);
 	struct LispSymbol *sload_path = LISP_UNTAG_OBJ(LISP_INTERN(ctx, "load-path"));
-	for (LispObject xs = sload_path->value; !LISP_NILP(ctx, xs); xs = lisp_cdr(ctx, xs)) {
-		LispObject x = lisp_car(ctx, xs);
+	DOLIST(ctx, x, sload_path->value) {
 		if (lisp_type(x) != LISP_STRING) goto out_free_buf;
 		struct LispString *dir = LISP_UNTAG_OBJ(x);
 		if (!(buf = realloc(buf, dir->len + sizeof "/" + filename_len)))

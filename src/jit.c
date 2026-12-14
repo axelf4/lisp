@@ -565,9 +565,7 @@ static enum Register reg_alloc(struct RegAlloc *ctx, RegSet mask) {
 }
 
 /** Allocates a register for the definition of @a ref. */
-static enum Register reg_def(struct RegAlloc *ctx, Ref ref, RegSet mask) {
-	assert(IS_VAR(ref));
-	union Node x = IR_GET(ctx->state, ref);
+static enum Register reg_def(struct RegAlloc *ctx, union Node x, RegSet mask) {
 	enum Register reg
 		= HAS_REG(x) && 1 << x.reg & mask ? x.reg // Already allocated
 		: reg_alloc(ctx, mask);
@@ -662,8 +660,8 @@ static void asm_stack_restore(struct RegAlloc *ctx) {
 		if (!is_asm_full(ctx)) asm_store(ctx, bp, e->slot, e->ty, e->ref);
 }
 
-static void asm_uload(struct RegAlloc *ctx, Ref ref, union Node x) {
-	enum Register reg = reg_def(ctx, ref, -1), fn = reg_use(ctx, x.a, -1);
+static void asm_uload(struct RegAlloc *ctx, union Node x) {
+	enum Register reg = reg_def(ctx, x, -1), fn = reg_use(ctx, x.a, -1);
 	asm_rmrd(&ctx->as, 1, XI_MOVrm, reg, reg, 0);
 	asm_rmrd(&ctx->as, 1, XI_MOVrm, reg, reg, offsetof(struct Upvalue, location));
 	asm_rmrd(&ctx->as, 1, XI_MOVrm, reg, fn, offsetof(struct Closure, upvalues[x.b]) - 1);
@@ -698,7 +696,7 @@ static void asm_loop(struct RegAlloc *ctx) {
 		Ref lref = ctx->phi_refs[reg];
 		union Node *in = &IR_GET(ctx->state, lref);
 		if (LIKELY(!in->spill_slot) || is_asm_full(ctx)) continue;
-		reg_def(ctx, lref, 1 << reg); // Resave "in" on each iteration
+		reg_def(ctx, *in, 1 << reg); // Resave "in" on each iteration
 		in->ty |= IR_MARK; // Remember that spilling is handled by loop
 		reg_use(ctx, lref, 1 << reg); // Allocate (now free) register
 	}
@@ -723,10 +721,10 @@ static void asm_ret_guard(struct RegAlloc *ctx, Ref pc_ref) {
 }
 
 static void asm_call(struct RegAlloc *ctx, Ref ref, union Node x) {
-	reg_def(ctx, ref, 1 << rax);
+	reg_def(ctx, x, 1 << rax);
 	// Evict caller-saved registers
 	FOR_ONES(reg, REG_ALL & ~CALLEE_SAVED_REGS & ~ctx->available)
-		reload(ctx, ctx->reg_costs[reg]);
+		if (is_asm_full(ctx)) return; else reload(ctx, ctx->reg_costs[reg]);
 	ctx->clobbers |= REG_ALL & ~CALLEE_SAVED_REGS;
 
 	struct LispSubr *f = UNTAG_OBJ(IR_GET(ctx->state, x.a).v);
@@ -765,19 +763,18 @@ static void asm_left(struct RegAlloc *ctx, enum Register dst, Ref ref) {
 	else reg_use(ctx, ref, 1 << dst);
 }
 
-static void asm_neg(struct RegAlloc *ctx, Ref ref) {
-	enum Register dst = reg_def(ctx, ref, -1);
+static void asm_neg(struct RegAlloc *ctx, union Node x) {
+	enum Register dst = reg_def(ctx, x, -1);
 	asm_rr(&ctx->as, 0, XI_GRP3, (uint8_t)XG_NEG, dst);
-	asm_left(ctx, dst, IR_GET(ctx->state, ref).a);
+	asm_left(ctx, dst, x.a);
 }
 
-static void asm_arith(struct RegAlloc *ctx, enum ImmGrp1 op, Ref ref) {
-	union Node x = IR_GET(ctx->state, ref), b = IR_GET(ctx->state, x.b);
-
+static void asm_arith(struct RegAlloc *ctx, enum ImmGrp1 op, union Node x) {
 	asm_guard(ctx, CC_O);
 
+	union Node b = IR_GET(ctx->state, x.b);
 	RegSet mask = ~(IS_VAR(x.b) && HAS_REG(b) ? 1 << b.reg : 0);
-	enum Register dst = reg_def(ctx, ref, mask);
+	enum Register dst = reg_def(ctx, x, mask);
 	if (IS_VAR(x.b)) {
 		enum Register src = reg_use(ctx, x.b, ~(1 << dst));
 		asm_rr(&ctx->as, 0, IMM_GRP1_MR(op), src, dst);
@@ -785,9 +782,8 @@ static void asm_arith(struct RegAlloc *ctx, enum ImmGrp1 op, Ref ref) {
 	asm_left(ctx, dst, x.a);
 }
 
-static void asm_proj(struct RegAlloc *ctx, Ref ref, size_t offset) {
-	union Node x = IR_GET(ctx->state, ref);
-	enum Register dst = reg_def(ctx, ref, -1), src = reg_use(ctx, x.a, -1);
+static void asm_proj(struct RegAlloc *ctx, union Node x, size_t offset) {
+	enum Register dst = reg_def(ctx, x, -1), src = reg_use(ctx, x.a, -1);
 	asm_rr(&ctx->as, 1, IMM_GRP1_MR(XG_ADD), REG_LISP_CTX, dst); // Uncompress
 	asm_rmrd(&ctx->as, 0, XI_MOVrm, dst, src, offset - 1);
 }
@@ -901,22 +897,22 @@ do_retry:
 		union Node x = IR_GET(state, ref);
 		if (is_nop(x)) continue; // Dead-code elimination (DCE)
 		if (is_asm_full(&ctx)) goto err_realloc;
-		if (x.ty & IR_GUARD) asm_type_guard(&ctx, ref);
+		if (x.ty & IR_GUARD) { asm_type_guard(&ctx, ref); x.reg = IR_GET(state, ref).reg; }
 		switch (x.op) {
 		case IR_SLOAD:
-			enum Register reg = reg_def(&ctx, ref, -1), bp = reg_use(&ctx, REF_BP, -1);
+			enum Register reg = reg_def(&ctx, x, -1), bp = reg_use(&ctx, REF_BP, -1);
 			asm_rmrd(&ctx.as, 1, XI_MOVrm, reg, bp, x.a * sizeof x.v);
 			break;
 		case IR_GLOAD:
 			struct LispSymbol *sym = UNTAG_OBJ(IR_GET(state, x.a).v);
 			int32_t p = GC_COMPRESS(&sym->value).p;
-			reg = reg_def(&ctx, ref, -1);
+			reg = reg_def(&ctx, x, -1);
 			asm_rmrd(&ctx.as, 1, XI_MOVrm, reg, REG_LISP_CTX, p);
 			break;
-		case IR_ULOAD: asm_uload(&ctx, ref, x); break;
+		case IR_ULOAD: asm_uload(&ctx, x); break;
 		case IR_PLOAD:
 			if (/* inherited spilled? */ x.b) { if (HAS_REG(x)) reload(&ctx, ref); }
-			else reg_def(&ctx, ref, 1 << x.a);
+			else reg_def(&ctx, x, 1 << x.a);
 			// Known side trace stack usage: Rectify parent spill slots and redo
 			if (ref == REF_FIRST && !is_pload_ok && ctx.num_spill_slots) {
 				if (ckd_addassign(&ctx.num_spill_slots, ctx.num_spill_slots % 2)) goto err;
@@ -935,11 +931,11 @@ do_retry:
 		case IR_PHI: asm_phi(&ctx, x); break;
 		default: unreachable();
 
-		case IR_NEG: asm_neg(&ctx, ref); break;
-		case IR_ADD: asm_arith(&ctx, XG_ADD, ref); break;
-		case IR_SUB: asm_arith(&ctx, XG_SUB, ref); break;
-		case IR_CAR: asm_proj(&ctx, ref, offsetof(struct LispPair, car)); break;
-		case IR_CDR: asm_proj(&ctx, ref, offsetof(struct LispPair, cdr)); break;
+		case IR_NEG: asm_neg(&ctx, x); break;
+		case IR_ADD: asm_arith(&ctx, XG_ADD, x); break;
+		case IR_SUB: asm_arith(&ctx, XG_SUB, x); break;
+		case IR_CAR: asm_proj(&ctx, x, offsetof(struct LispPair, car)); break;
+		case IR_CDR: asm_proj(&ctx, x, offsetof(struct LispPair, cdr)); break;
 		}
 	}
 
@@ -1078,14 +1074,15 @@ static IrRef record_subr(struct LispCtx *ctx, struct JitState *state, uintptr_t 
 		take_snapshot(state);
 		return emit_opt(state, (union Node) { .op = proj_op, TY_ANY, .a = a });
 
-	default: unreachable(); case JIT_F_ABORT: nyi(state); case 0:
+	default: unreachable(); case JIT_F_ABORT: nyi(state); case JIT_F_NONE:
 	}
 
+	for (unsigned i = 1; i < x.c; ++i) SLOT(state, x.a + 2 + i - 1);
 	take_snapshot(state); // Type guard may get added to return value
 	IrRef result = emit(state, (union Node)
 		{ .op = IR_CALL, .ty = TY_ANY, .a = ref, .b = x.c });
 	for (unsigned i = 0; i < x.c; ++i) {
-		IrRef arg = SLOT(state, x.a + 2 + i);
+		IrRef arg = state->bp[x.a + 2 + i];
 		uint8_t ty = arg >> REF_TYPE_SHIFT & IR_TYPE;
 		emit(state, (union Node) { .op = IR_CALLARG, .ty = ty, .a = arg });
 	}
