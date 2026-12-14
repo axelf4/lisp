@@ -421,7 +421,6 @@ struct LispCtx *lisp_new() {
 #if ENABLE_JIT
 	if (!(ctx->traces = calloc(1, sizeof *ctx->traces))) goto err_free_stack;
 	if (!(ctx->jit_state = jit_new())) { free(ctx->traces); goto err_free_stack; }
-	ctx->current_trace = NULL;
 #endif
 
 	ctx->symbol_tbl = tbl_new();

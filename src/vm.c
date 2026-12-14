@@ -256,7 +256,6 @@ static int run(struct LispCtx *ctx, struct Chunk *chunk, struct Instruction *pc,
 	bp[0] = TAG_OBJ(chunk);
 	bp[1] = (uintptr_t)NULL;
 #if ENABLE_JIT
-	assert(!ctx->current_trace);
 	memset(ctx->hotcounts, JIT_THRESHOLD, sizeof ctx->hotcounts);
 #endif
 

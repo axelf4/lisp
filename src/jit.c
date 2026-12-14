@@ -45,6 +45,7 @@
 #include <stdckdint.h>
 #include <stdio.h>
 #include <assert.h>
+#include <unwind.h>
 #include "vm.h"
 #include "asm.h"
 #include "lisp_tracepoint.h"
@@ -440,6 +441,60 @@ static void peel_loop(struct JitState *state) {
 	}
 }
 
+enum {
+	DW_OP_addr = 0x03,
+	DW_OP_deref = 0x06,
+	DW_OP_mul = 0x1e,
+	DW_OP_plus = 0x22,
+	DW_OP_plus_uconst = 0x23,
+	DW_OP_lit0 = 0x30,
+	DW_OP_deref_size = 0x94,
+	DW_OP_breg0 = 0x70,
+
+	DW_CFA_same_value = 0x08,
+	DW_CFA_def_cfa_expression = 0x0f,
+	DW_CFA_val_expression = 0x16,
+
+	DW_EH_PE_udata4 = 0x03,
+	DW_EH_PE_pcrel = 0x10,
+	RA = 16, ///< DWARF Return Address register number.
+};
+
+/** Call Frame Information .eh_frame section for trace machine code areas. */
+static const struct [[gnu::packed]] EhFrame {
+	alignas(void *) struct [[gnu::packed]] {
+		uint32_t length, cie_id;
+		uint8_t version, augmentation[3],
+			code_alignment_factor, data_alignment_factor,
+			return_address_register, augmentation_size, code_enc;
+	} cie; ///< Common Information Entry (CIE).
+	alignas(void *) struct [[gnu::packed]] {
+		uint32_t length, cie_pointer, initial_location, address_range;
+		uint8_t augmentation_size, instructions[28];
+	} fde; ///< Frame Description Entry (FDE).
+	alignas(void *) uint32_t length;
+} eh_frame = {
+	{ sizeof eh_frame.cie - sizeof eh_frame.length, 0, 1, "zR", 1, 1, RA,
+	  sizeof eh_frame.cie.code_enc, DW_EH_PE_pcrel | DW_EH_PE_udata4 },
+	{ sizeof eh_frame.fde - sizeof eh_frame.length,
+	  offsetof(struct EhFrame, fde.cie_pointer),
+	  sizeof eh_frame - offsetof(struct EhFrame, fde.initial_location),
+	  MCODE_CAPACITY - sizeof eh_frame, 0, {
+		  DW_CFA_same_value, REG_LISP_CTX,
+
+		  DW_CFA_val_expression, RA, 9, DW_OP_addr, 0,0,0,0,0,0,0,0,
+
+		  DW_CFA_def_cfa_expression, 12,
+		  DW_OP_breg0 + REG_LISP_CTX, offsetof(struct LispCtx, this_trace), DW_OP_deref,
+		  DW_OP_plus_uconst, offsetof(struct LispTrace, num_spill_slots),
+		  DW_OP_deref_size, sizeof (struct LispTrace) {}.num_spill_slots,
+		  DW_OP_lit0 + sizeof(void *), DW_OP_mul, DW_OP_breg0 + 7, 0, DW_OP_plus,
+	  }
+	},
+	0
+};
+static_assert(offsetof(struct LispCtx, this_trace) < 0x3f, "overflows 1-byte SLEB128");
+
 struct RegAlloc {
 	struct Assembler as;
 	struct JitState *state;
@@ -562,7 +617,7 @@ static void asm_exit_trampolines(struct Assembler *restrict as) {
 #define EXIT_TRAMPOLINE(end, exit_num) ((end) - 7 - 4 * (exit_num))
 /** Emits a conditional jump to the side exit trampoline. */
 static void asm_guard(struct RegAlloc *ctx, enum Cc cc) {
-	uint8_t *end = ctx->as.buf - ASM_HIWATER + MCODE_CAPACITY,
+	uint8_t *end = ctx->as.buf - sizeof eh_frame - ASM_HIWATER + MCODE_CAPACITY,
 		*target = EXIT_TRAMPOLINE(end, ctx->snapshot_idx);
 	asm_write32(&ctx->as, REL32(ctx->as.p, target));
 	*--ctx->as.p = XI_Jcc | cc;
@@ -760,6 +815,10 @@ static void patch_exit(struct LispTrace *parent, uint8_t exit_num, struct LispTr
 	__builtin___clear_cache(beg, end);
 }
 
+struct dwarf_eh_bases { uintptr_t tbase, dbase, func; };
+void __register_frame(const void *), __deregister_frame(const void *);
+void *_Unwind_Find_FDE(const void *pc, struct dwarf_eh_bases *bases);
+
 static struct LispTrace *assemble_trace(struct JitState *state, enum TraceLink link_type) {
 	state->need_snapshot = true, take_snapshot(state);
 	if (link_type == TRACE_LINK_LOOP) peel_loop(state);
@@ -767,13 +826,22 @@ static struct LispTrace *assemble_trace(struct JitState *state, enum TraceLink l
 	state->snapshots[0].beg = REF_FIRST;
 
 #define ALIGN_PAGE(p) ((void *) ((uintptr_t) (p) & ~(page_size() - 1)))
+	void side_exit_interpr();
 	if (LIKELY(state->as.p > state->as.buf)) {
 		if (mprotect(ALIGN_PAGE(state->as.p), 1, PROT_WRITE)) die("mprotect failed");
 	} else {
 		if (false) err_realloc:
 			if (mprotect(ALIGN_PAGE(state->as.p), 1, PROT_EXEC)) die("mprotect failed");
 		if (!LIKELY(asm_init(&state->as))) return NULL;
-		state->as.buf += ASM_HIWATER;
+#if !USE_SJLJ
+		struct EhFrame *p = (struct EhFrame *)state->as.buf;
+		*p = eh_frame;
+		memcpy(p->fde.instructions + 6, &(void (*)()){ side_exit_interpr }, sizeof(void *));
+		__register_frame(&p->fde);
+		struct dwarf_eh_bases bases [[maybe_unused]];
+		assert(_Unwind_Find_FDE(p + 1, &bases) && "bad unwind table registration");
+#endif
+		state->as.buf += sizeof eh_frame + ASM_HIWATER;
 		asm_exit_trampolines(&state->as);
 	}
 	bool is_pload_ok = false;
@@ -805,7 +873,6 @@ do_retry:
 	switch (link_type) {
 	case TRACE_LINK_LOOP: break;
 	case TRACE_LINK_INTERPR:
-		void side_exit_interpr();
 		int32_t jmp_dest = REL32(ctx.end, side_exit_interpr);
 		memcpy(ctx.end - sizeof jmp_dest, &jmp_dest, sizeof jmp_dest);
 		asm_grp1_imm(&ctx.as, 1, XG_ADD,
@@ -913,7 +980,7 @@ do_retry:
 		[[fallthrough]];
 	case TRACE_LINK_LOOP:
 		asm_mov_mi64(&ctx.as, REG_LISP_CTX,
-			offsetof(struct LispCtx, current_trace), (uintptr_t) result);
+			offsetof(struct LispCtx, this_trace), (uintptr_t)result);
 		break;
 	default: unreachable();
 	}
@@ -924,7 +991,7 @@ do_retry:
 		.num_snapshots = state->num_snapshots,
 		.num_spill_slots = ctx.num_spill_slots,
 		.mcode_size = ctx.end - ctx.as.p,
-		.mcode_tail = ctx.as.buf - ASM_HIWATER + MCODE_CAPACITY - ctx.as.p,
+		.mcode_tail = ctx.as.buf - sizeof eh_frame - ASM_HIWATER + MCODE_CAPACITY - ctx.as.p,
 		.start_pc = state->start_pc,
 		.next = state->parent ? state->parent->next : NULL,
 		.root = state->parent ? state->parent->root : result,
@@ -936,7 +1003,6 @@ do_retry:
 	memcpy(p, state->snapshots, size = state->num_snapshots * sizeof *state->snapshots);
 	p += size;
 	memcpy(p, state->stack_entries, state->num_stack_entries * sizeof *state->stack_entries);
-	// TODO Register FDE for mcode with __register_frame()
 
 	state->as = ctx.as;
 	if (state->parent) patch_exit(state->parent, state->side_exit_num, result);
@@ -1155,7 +1221,7 @@ void jit_flush(struct LispCtx *ctx) {
 }
 
 static struct SideExitResult restore_snapshot(struct LispCtx *ctx, uintptr_t *regs) {
-	struct LispTrace *trace = ctx->current_trace;
+	struct LispTrace *trace = ctx->this_trace;
 	uint8_t exit_num = *regs;
 	union Node *insns = (union Node *) trace->data;
 	struct Snapshot *snapshots = (struct Snapshot *) (insns + trace->len),
@@ -1221,7 +1287,6 @@ struct SideExitResult trace_exec(struct LispCtx *ctx, struct LispTrace *trace) {
 		"rbp",
 #endif
 		"r8", "r9", "r10", "r11", "r12", "r13", "r14", "cc", "memory", "redzone");
-	ctx->current_trace = NULL;
 	return result;
 }
 
