@@ -214,6 +214,27 @@ static void test_reader_ignores_whitespace(void **state) {
 					LISP_CONST(ctx, fquote), lisp_cons(ctx, y, NIL(ctx))))));
 }
 
+static void test_printer(void **state) {
+	struct LispCtx *ctx = *state;
+	char *buf;
+	size_t size;
+	FILE *f;
+	if (!(f = open_memstream(&buf, &size))) fail();
+
+	lisp_print(ctx, lisp_cons(ctx, TAG_SMI(0), NIL(ctx)), f);
+	fflush(f);
+	assert_string_equal(buf, "(0)");
+
+	fseek(f, 0, SEEK_SET);
+	lisp_print(ctx, lisp_cons(ctx, NIL(ctx), lisp_cons(ctx,
+				LISP_INTERN(ctx, "foo"), lisp_str(ctx, 1, "x"))), f);
+	fflush(f);
+	assert_string_equal(buf, "(nil foo . \"x\")");
+
+	fclose(f);
+	free(buf);
+}
+
 static LispObject eval(struct LispCtx *ctx, const char *s) {
 	LispObject form, value;
 	assert_int_equal(lisp_read_whole(ctx, s, &form), LISP_READ_OK);
@@ -269,6 +290,7 @@ int main() {
 		cmocka_unit_test(test_intern_recognizes_nil),
 		cmocka_unit_test(test_reader),
 		cmocka_unit_test(test_reader_ignores_whitespace),
+		cmocka_unit_test(test_printer),
 		cmocka_unit_test(test_eval),
 		cmocka_unit_test(test_closure_captures_env),
 		cmocka_unit_test(test_macros_work),
