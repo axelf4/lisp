@@ -1030,9 +1030,9 @@ static IrRef record_subr(struct LispCtx *ctx, struct JitState *state, uintptr_t 
 	IrRef ref = SLOT(state, x.a), a = 0, b = 0;
 	struct LispSubr *subr = UNTAG_OBJ(bp[x.a]);
 
-	union Node fn_node = IR_GET(state, ref);
-	if (IS_VAR(ref) && !(fn_node.op == IR_GLOAD && subr->jit_id &&
-			lisp_symbol_to_keyword(ctx, IR_GET(state, fn_node.a).v) >= LISP_KW_F_EQ))
+	/* union Node fn_node = IR_GET(state, ref); */
+	/* if (IS_VAR(ref) && !(fn_node.op == IR_GLOAD && subr->jit_id && */
+	/* 		lisp_symbol_to_keyword(ctx, IR_GET(state, fn_node.a).v) >= LISP_KW_F_EQ)) */
 		guard_value(state, &ref, bp[x.a]);
 
 	switch (x.c) {
@@ -1043,9 +1043,24 @@ static IrRef record_subr(struct LispCtx *ctx, struct JitState *state, uintptr_t 
 
 	switch (subr->jit_id) {
 	case JIT_F_EQ:
-		enum SsaOp cmp_op = IR_EQ; // TODO Only for types with referential equality
+		enum SsaOp cmp_op = IR_EQ;
+
+		LispObject value;
+		if ((a >> REF_TYPE_SHIFT & IR_TYPE) < (b >> REF_TYPE_SHIFT & IR_TYPE)) {
+			value = bp[x.a + 2];
+		} else {
+			IrRef tmp = a;
+			a = b;
+			b = tmp;
+			value = bp[x.a + 2 + 1];
+		}
+
+		uint8_t ty = lisp_type(value);
+		if (ty > LISP_SYMBOL) break; // Skip non-referantial eq types
+		guard_type(state, &a, ty);
+
 	do_record_cmp:
-		LispObject value = subr->f(ctx, x.c, bp + x.a + 2);
+		value = subr->f(ctx, x.c, bp + x.a + 2);
 		enum SsaOp op = cmp_op ^ NILP(ctx, value);
 		emit_opt(state, (union Node) {{ op, IR_EFFECTFUL | TY_ANY, a, b, {} }});
 		return emit_const(state, lisp_type(value), value);

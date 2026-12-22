@@ -111,15 +111,15 @@ struct LispRef {
 
 /** Lisp object variant. */
 enum LispType : unsigned char {
-	LISP_PAIR,
-	LISP_SYMBOL,
-	LISP_STRING,
-	LISP_SUBROUTINE,
-	LISP_CLOSURE,
-	LISP_UPVALUE,
-	LISP_BYTECODE,
 	LISP_NIL,
 	LISP_INTEGER,
+	LISP_SUBROUTINE,
+	LISP_CLOSURE,
+	LISP_SYMBOL,
+	LISP_PAIR,
+	LISP_STRING,
+	LISP_UPVALUE,
+	LISP_BYTECODE,
 };
 
 struct LispObjectHeader {
